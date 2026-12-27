@@ -1,0 +1,74 @@
+/// Deterministic, seeded state-machine explorer for property & invariant testing.
+///
+/// Feeds pseudo-random action sequences into a [[Store]], advances virtual time, lets a mock driver
+/// handle due requests if desired, and asserts `invariant` after every single step. On failure,
+/// reports the seed, failing step, reason, and the exact trace of actions that reproduced it.
+namespace tca
+
+/// Fast, deterministic xorshift64* PRNG for reproducible fuzz runs.
+@derive(Copy, Eq, Show)
+pub struct Rng { pub state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed } } }
+
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    r.state = x
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+/// Returns a uniform-ish value in `0..bound` (or 0 when `bound == 0`).
+pub fn Rng.below(mut r: Rng, bound: u64) -> u64 {
+    if bound == 0 { 0 } else { r.next() % bound }
+}
+
+pub fn Rng.chance(mut r: Rng, pct: u64) -> bool { r.below(100) < pct }
+
+/// Reported when [[explore]] violates an invariant.
+@derive(Eq, Show)
+pub struct FuzzFailure {
+    pub seed: u64
+    pub step: u64
+    pub reason: str
+    /// The last actions (up to 32) leading up to and including the failing step.
+    pub trace: Vec<str>
+}
+
+/// Runs `steps` seeded pseudo-random actions through `store`, checking `invariant` after every step.
+/// `next_action` chooses the next action given `(state, mut rng)`. `on_request` can optionally inspect
+/// or handle due requests (pass `{ _, _ => () }` to ignore requests).
+pub fn explore<S: std.Storable, A: std.Show + std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut store: Store<S, A, R, K>,
+    seed: u64,
+    steps: u64,
+    step_ns: u64,
+    next_action: (S, mut Rng) -> A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+    on_request: (mut Store<S, A, R, K>, move R) -> (),
+    invariant: (S) -> Option<str>,
+) fails { FuzzFailure } {
+    let rng = Rng.new(seed)
+    let trace: Vec<str> = []
+    if invariant(store.state) is .Some(reason) {
+        fail FuzzFailure { seed, step: 0, reason, trace }
+    }
+    for i in 1..steps + 1 {
+        store.now_ns += step_ns
+        let action = next_action(store.state, mut rng)
+        if trace.len() >= 32 { let _ = try trace.remove(0) }
+        trace.push("$action")
+        store.send(move action, reduce)
+        if invariant(store.state) is .Some(reason) {
+            fail FuzzFailure { seed, step: i, reason, trace }
+        }
+        while store.next_request(store.now_ns) is .Some(req) {
+            on_request(mut store, move req)
+            if invariant(store.state) is .Some(reason) {
+                fail FuzzFailure { seed, step: i, reason, trace }
+            }
+        }
+    }
+}

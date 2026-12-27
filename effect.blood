@@ -1,0 +1,80 @@
+/// What a reducer asks to happen after it changes the state.
+///
+/// Effects are plain data carrying typed requests `R` and `Copy` cancellation/debounce keys `K`
+/// (defaulting to `u64`). Using a `Copy` enum or integer for `K` avoids allocating formatted string
+/// keys on hot paths such as typing or scrolling.
+namespace tca
+
+/// One step of an [[Effect]].
+@derive(Eq, Show)
+pub enum Op<A, R, K = u64> {
+    /// Feeds an action straight back to the reducer before the outer `send` returns.
+    Send(A)
+    /// Performs a request. With `.Some(key)`, supersedes any queued or in-flight work of that key.
+    Run { key: Option<K>, request: R }
+    /// Performs a request once `ns` pass with no newer `Later`, `Run`, or `Cancel` of `key`.
+    Later { key: K, ns: u64, request: R }
+    /// Cancels both queued and in-flight work of `key`.
+    Cancel(K)
+}
+
+/// The work that follows an action, in order. `Store` reuses one `Effect` buffer across calls so
+/// reducers allocate nothing on the hot path.
+@derive(Eq, Show)
+pub struct Effect<A, R, K = u64> { pub ops: Vec<Op<A, R, K>> = [] }
+
+pub fn Effect.new<A, R, K>() -> Effect<A, R, K> { Effect<A, R, K> {} }
+
+/// Sends `action` back to the reducer.
+pub fn Effect.send<A, R, K>(mut e: Effect<A, R, K>, move action: A) { e.ops.push(.Send(move action)) }
+
+/// Performs `request`. Cannot be cancelled by key.
+pub fn Effect.run<A, R, K>(mut e: Effect<A, R, K>, move request: R) { e.ops.push(.Run { key: .None, request }) }
+
+/// Performs `request` under `key`, replacing any queued work and cancelling any in-flight work of `key`.
+pub fn Effect.run_as<A, R, K: Copy>(mut e: Effect<A, R, K>, key: K, move request: R) {
+    e.ops.push(.Run { key: .Some(key), request })
+}
+
+/// Performs `request` once `ns` nanoseconds pass with no other debounced effect of `key`.
+pub fn Effect.debounce<A, R, K: Copy>(mut e: Effect<A, R, K>, key: K, ns: u64, move request: R) {
+    e.ops.push(.Later { key, ns, request })
+}
+
+/// Cancels queued and in-flight work of `key`.
+pub fn Effect.cancel<A, R, K: Copy>(mut e: Effect<A, R, K>, key: K) { e.ops.push(.Cancel(key)) }
+
+/// Adds a child's effect, lifting its actions into this one's while keeping the same requests and keys:
+/// `fx.lift(move child_fx) { move a => .Child(move a) }`.
+pub fn Effect.lift<A: std.Storable, B: std.Storable, R: std.Storable, K: std.Storable>(mut e: Effect<B, R, K>, move child: Effect<A, R, K>, f: (move A) -> B) {
+    for op in move child.ops {
+        match move op {
+            .Send(a) => e.ops.push(.Send(f(move a)))
+            .Run { key, request } => e.ops.push(.Run { key, request })
+            .Later { key, ns, request } => e.ops.push(.Later { key, ns, request })
+            .Cancel(key) => e.ops.push(.Cancel(key))
+        }
+    }
+}
+
+/// Adds a child's effect, lifting actions, requests, and keys into the parent's types.
+pub fn Effect.lift_all<A: std.Storable, B: std.Storable, R1: std.Storable, R2: std.Storable, K1: Copy + std.Storable, K2: Copy + std.Storable>(
+    mut e: Effect<B, R2, K2>,
+    move child: Effect<A, R1, K1>,
+    map_a: (move A) -> B,
+    map_r: (move R1) -> R2,
+    map_k: (K1) -> K2,
+) {
+    for op in move child.ops {
+        match move op {
+            .Send(a) => e.ops.push(.Send(map_a(move a)))
+            .Run { key, request } => e.ops.push(.Run { key: match key { .Some(k) => .Some(map_k(k)), .None => .None }, request: map_r(move request) })
+            .Later { key, ns, request } => e.ops.push(.Later { key: map_k(key), ns, request: map_r(move request) })
+            .Cancel(key) => e.ops.push(.Cancel(map_k(key)))
+        }
+    }
+}
+
+pub fn Effect.is_empty<A, R, K>(e: Effect<A, R, K>) -> bool { e.ops.is_empty() }
+
+pub fn Effect.clear<A, R, K>(mut e: Effect<A, R, K>) { e.ops.clear() }

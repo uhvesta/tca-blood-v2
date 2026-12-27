@@ -1,0 +1,198 @@
+namespace tca
+
+@derive(Copy, Eq, Show)
+priv enum Slot { Search, Save(u64), Ping }
+
+@derive(Eq, Show)
+priv enum Msg {
+    Bump
+    Ping
+    Pong
+    Type(str)
+    Save(u64)
+    CancelSearch
+    Stamp
+}
+
+@derive(Eq, Show)
+priv enum Req {
+    Search(str)
+    Save(u64)
+    Done
+}
+
+@derive(Eq, Show)
+priv struct Model {
+    count: u64 = 0
+    query: str = ""
+    stamped_ns: u64 = 0
+    pongs: u64 = 0
+}
+
+priv fn step_model(mut s: Model, move a: Msg, mut fx: Effect<Msg, Req, Slot>) {
+    match move a {
+        .Bump => s.count += 1
+        .Ping => { s.count += 1; fx.send(.Pong) }
+        .Pong => { s.pongs += 1; fx.run(.Done) }
+        .Type(q) => {
+            s.query = q.clone()
+            fx.debounce(.Search, 300_000_000, .Search(move q))
+        }
+        .Save(id) => fx.run_as(.Save(id), .Save(id))
+        .CancelSearch => fx.cancel(.Search)
+        .Stamp => ()
+    }
+}
+
+test "Store.send allocates nothing on pure actions and reuses buffers after warmup" {
+    let st = Store.new<Model, Msg, Req, Slot>(Model {})
+    // Warm up pure path and effect path.
+    st.send(.Bump, step_model)
+    st.send(.Ping, step_model)
+    while st.next_request(0) is .Some(_) {}
+
+    // Pure action: 0 heap allocations.
+    let before = std.perf.heap_allocs()
+    for _ in 0..100 { st.send(.Bump, step_model) }
+    let pure_allocs = std.perf.heap_allocs() - before
+    assert pure_allocs == 0
+    assert st.state.count == 102 && st.rev == 102
+
+    // Effect-emitting + follow-up action + keyed run_as: 0 heap allocations after warmup.
+    st.send(.Save(1), step_model)
+    while st.next_request(0) is .Some(_) {}
+    let before_fx = std.perf.heap_allocs()
+    for _ in 0..50 {
+        st.send(.Ping, step_model)
+        st.send(.Save(1), step_model)
+        while st.next_request(0) is .Some(_) {}
+    }
+    let fx_allocs = std.perf.heap_allocs() - before_fx
+    assert fx_allocs == 0
+    assert st.state.pongs == 51
+}
+
+test "Store debounces by Copy key, reports next_deadline, and cancels in-flight work" {
+    let st = Store.new<Model, Msg, Req, Slot>(Model {})
+    st.track_cancels()
+    st.send_at(100, .Type("a"), step_model)
+    st.send_at(200, .Type("ab"), step_model)
+    assert st.pending() == 1
+    assert st.next_deadline() == .Some(200 + 300_000_000)
+    assert st.next_step(200 + 299_999_999) is .None
+    assert st.next_step(200 + 300_000_000) == .Some(Step.Run { key: .Some(.Search), request: .Search("ab") })
+
+    // Superseding an in-flight keyed request emits a Cancel step before the new Run.
+    st.send_at(400_000_000, .Type("abc"), step_model)
+    assert st.next_step(400_000_000) == .Some(Step.Cancel(.Search))
+    assert st.next_step(400_000_000) is .None
+    assert st.next_step(700_000_000) == .Some(Step.Run { key: .Some(.Search), request: .Search("abc") })
+
+    // Finishing the key prevents redundant Cancel later.
+    st.finish(.Search)
+    st.send_at(800_000_000, .CancelSearch, step_model)
+    assert st.next_step(800_000_000) is .None
+}
+
+test "reducers can use Blood services directly via direct-dispatch send" {
+    provide { std.sys.Clock.Fixed } {
+        let st = Store.new<Model, Msg, Req, Slot>(Model {})
+        st.send_now(.Stamp) { mut s, move a, mut fx =>
+            if a is .Stamp { s.stamped_ns = std.sys.Clock.now() + 42 } else { step_model(mut s, move a, mut fx) }
+        }
+        assert st.state.stamped_ns == 42 && st.now_ns == 0
+    }
+}
+
+test "TestStore enforces exhaustive state, virtual time, debounces, and in-flight cancellations" {
+    let t = TestStore.new<Model, Msg, Req, Slot>(Model {})
+    t.send(.Ping, step_model) { mut s => s.count = 1 }?
+    t.receive(.Pong, step_model) { mut s => s.pongs = 1 }?
+    t.requested(.Done)?
+
+    // Virtual-time debounce check: fails with NotDueYet before deadline.
+    t.send(.Type("he"), step_model) { mut s => s.query = "he" }?
+    t.advance(100_000_000)
+    t.assert_none_due()?
+    assert (try t.requested(.Search("he"))) is .Err(TestFailure.NotDueYet { .. })
+
+    // Newer keystroke resets the 300ms window.
+    t.send(.Type("hello"), step_model) { mut s => s.query = "hello" }?
+    t.advance(250_000_000)
+    t.assert_none_due()?
+    t.advance(50_000_000)
+    t.requested(.Search("hello"))?
+
+    // Cancelling while `.Search` is in-flight surfaces via `cancelled`.
+    t.send(.CancelSearch, step_model) { _ => () }?
+    t.cancelled(.Search)?
+    t.check({ s => if s.count == 1 && s.pongs == 1 { .None } else { .Some("bad counts") } })?
+    t.finish()?
+}
+
+priv struct Opaque {
+    // Intentionally does NOT derive Eq or Show.
+    items: Vec<str> = []
+    selected: u64 = 0
+}
+
+@derive(Eq, Show)
+priv struct Slice { count: u64, selected: u64 }
+
+priv fn reduce_opaque(mut s: Opaque, move a: Msg, mut fx: Effect<Msg, Req, Slot>) {
+    match move a {
+        .Bump => { s.items.push("x"); s.selected = s.items.len() - 1 }
+        .Type(q) => fx.debounce(.Search, 100, .Search(move q))
+        _ => ()
+    }
+}
+
+priv fn project_opaque(s: Opaque) -> Slice { Slice { count: s.items.len(), selected: s.selected } }
+
+test "Probe tests projected slices and invariants on non-Eq states" {
+    let p = Probe.new<Opaque, Msg, Req, Slot>(Opaque {})
+    p.send_slice(.Bump, reduce_opaque, project_opaque) { mut sl => sl.count = 1; sl.selected = 0 }?
+    p.send_slice(.Bump, reduce_opaque, project_opaque) { mut sl => sl.count = 2; sl.selected = 1 }?
+    p.check({ s => if s.selected < s.items.len() { .None } else { .Some("selected out of bounds") } })?
+    p.send(.Type("q"), reduce_opaque)
+    p.assert_none_due()?
+    p.advance(100)
+    p.requested(.Search("q"))?
+    p.finish()?
+}
+
+@derive(Eq, Show) priv enum ChildA { Inc }
+@derive(Eq, Show) priv enum ChildR { Save }
+@derive(Copy, Eq, Show) priv enum ChildK { One }
+@derive(Eq, Show) priv enum ParentA { Child(ChildA) }
+@derive(Eq, Show) priv enum ParentR { FromChild(ChildR) }
+@derive(Copy, Eq, Show) priv enum ParentK { Child(ChildK) }
+
+test "Effect.lift and lift_all compose child effects cleanly" {
+    let child = Effect.new<ChildA, ChildR, ChildK>()
+    child.send(.Inc)
+    child.debounce(.One, 50, .Save)
+    let parent = Effect.new<ParentA, ParentR, ParentK>()
+    parent.lift_all(move child, { move a => .Child(move a) }, { move r => .FromChild(move r) }, { k => .Child(k) })
+    assert parent.ops.len() == 2
+    assert parent.ops[0] == Op.Send(ParentA.Child(.Inc))
+    assert parent.ops[1] == Op.Later { key: .Child(.One), ns: 50, request: .FromChild(.Save) }
+}
+
+priv fn check_count_cap(s: Model) -> Option<str> { if s.count <= 500 { .None } else { .Some("count exceeded 500") } }
+
+priv fn next_fuzz_msg(_: Model, mut rng: Rng) -> Msg {
+    match rng.below(3) { 0 => .Bump, 1 => .Ping, _ => .Save(rng.below(4)) }
+}
+
+test "explore runs deterministic fuzzing and reports minimal trace on invariant failure" {
+    // 200 steps never exceeds 500.
+    let ok_store = Store.new<Model, Msg, Req, Slot>(Model {})
+    explore(mut ok_store, 1337, 200, 10, next_fuzz_msg, step_model, { _, move _ => () }, check_count_cap)?
+
+    // 1000 steps deterministically trips the invariant and records the action trace.
+    let bad_store = Store.new<Model, Msg, Req, Slot>(Model {})
+    let got = try explore(mut bad_store, 1337, 1000, 10, next_fuzz_msg, step_model, { _, move _ => () }, check_count_cap)
+    assert got is .Err(FuzzFailure { seed: 1337, reason: "count exceeded 500", .. })
+    if got is .Err(f) { assert f.step > 0 && f.trace.len() == 32 }
+}

@@ -1,0 +1,221 @@
+/// A zero-allocation, direct-dispatch store on the thread that owns it.
+///
+/// Unlike v1, `Store` holds only data (no `fn` pointer):
+/// - Reducers are passed directly to `send`, allowing inlining and safe Blood `needs` (such as
+///   `std.sys.Clock` or `std.sys.Random`).
+/// - `Store` can live straight inside `std.hot` for C/Rust embedding with no `park`/`wake` dance.
+/// - Internal `fx`, `inbox`, and `scratch` buffers are reused across calls so hot-path actions
+///   perform zero heap allocations.
+namespace tca
+
+/// A request waiting in the store's queue.
+@derive(Eq, Show)
+pub struct Pending<R, K = u64> {
+    pub key: Option<K>
+    pub due_ns: u64
+    pub request: R
+}
+
+/// One step for a driver that tracks in-flight cancellations.
+@derive(Eq, Show)
+pub enum Step<R, K = u64> {
+    /// An in-flight request with `key` was cancelled or superseded by a newer effect.
+    Cancel(K)
+    /// A request is due to run. Call `Store.finish(key)` once async work for `.Some(key)` completes.
+    Run { key: Option<K>, request: R }
+}
+
+/// Holds state, queued/debounced requests, and reusable scratch buffers.
+pub struct Store<S, A, R, K = u64> {
+    pub state: S
+    /// Goes up once per outermost `send`, for views that cache by revision.
+    pub rev: u64 = 0
+    pub now_ns: u64 = 0
+    priv queue: Vec<Pending<R, K>> = []
+    priv inbox: Vec<A> = []
+    priv scratch: Vec<A> = []
+    priv fx: Effect<A, R, K> = Effect<A, R, K> {}
+    priv active: Vec<K> = []
+    priv cancels: Vec<K> = []
+    priv track_inflight: bool = false
+}
+
+pub fn Store.new<S, A, R, K>(move state: S) -> Store<S, A, R, K> {
+    Store<S, A, R, K> { state }
+}
+
+/// Enables tracking of in-flight keyed requests so `Cancel`/`run_as`/`debounce` produce `Step.Cancel`.
+pub fn Store.track_cancels<S, A, R, K>(mut st: Store<S, A, R, K>) {
+    st.track_inflight = true
+}
+
+priv fn cancel_key<R, K: Copy + Eq>(
+    mut queue: Vec<Pending<R, K>>,
+    mut active: Vec<K>,
+    mut cancels: Vec<K>,
+    track_inflight: bool,
+    key: K,
+) {
+    queue.retain { p => p.key != .Some(key) }
+    if track_inflight && active.contains(key) {
+        active.retain { k => k != key }
+        if !cancels.contains(key) { cancels.push(key.clone()) }
+    }
+}
+
+/// Drains `ops` in place (preserving its buffer capacity), queueing requests and pushing follow-up
+/// actions onto `inbox` in LIFO order so the first sent runs next.
+priv fn drain_ops<A: std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut queue: Vec<Pending<R, K>>,
+    mut inbox: Vec<A>,
+    mut scratch: Vec<A>,
+    mut active: Vec<K>,
+    mut cancels: Vec<K>,
+    track_inflight: bool,
+    mut ops: Vec<Op<A, R, K>>,
+    now_ns: u64,
+) {
+    ops.reverse()
+    scratch.clear()
+    while (try ops.pop()).ok() is .Some(op) {
+        match move op {
+            .Send(next) => scratch.push(move next)
+            .Run { key, request } => {
+                if key is .Some(k) { cancel_key(mut queue, mut active, mut cancels, track_inflight, k) }
+                queue.push(Pending<R, K> { key, due_ns: 0, request })
+            }
+            .Later { key, ns, request } => {
+                cancel_key(mut queue, mut active, mut cancels, track_inflight, key)
+                queue.push(Pending<R, K> { key: .Some(key), due_ns: now_ns + ns, request })
+            }
+            .Cancel(key) => cancel_key(mut queue, mut active, mut cancels, track_inflight, key)
+        }
+    }
+    // Popping `scratch` onto `inbox` reverses it so `inbox.pop()` runs the first emitted action first.
+    while (try scratch.pop()).ok() is .Some(a) { inbox.push(move a) }
+}
+
+/// Reduces `action`, then every follow-up action its effects send, before returning.
+/// Performs zero heap allocations on actions that emit no effects (and after warmup on actions that do).
+pub fn Store.send<S: std.Storable, A: std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut st: Store<S, A, R, K>,
+    move action: A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+) {
+    st.fx.ops.clear()
+    reduce(mut st.state, move action, mut st.fx)
+    if !st.fx.ops.is_empty() {
+        drain_ops(mut st.queue, mut st.inbox, mut st.scratch, mut st.active, mut st.cancels, st.track_inflight, mut st.fx.ops, st.now_ns)
+        while (try st.inbox.pop()).ok() is .Some(next) {
+            st.fx.ops.clear()
+            reduce(mut st.state, move next, mut st.fx)
+            if !st.fx.ops.is_empty() {
+                drain_ops(mut st.queue, mut st.inbox, mut st.scratch, mut st.active, mut st.cancels, st.track_inflight, mut st.fx.ops, st.now_ns)
+            }
+        }
+    }
+    st.rev += 1
+}
+
+/// Updates `now_ns` and reduces `action`.
+pub fn Store.send_at<S: std.Storable, A: std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut st: Store<S, A, R, K>,
+    now_ns: u64,
+    move action: A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+) {
+    st.now_ns = now_ns
+    st.send(move action, reduce)
+}
+
+/// Reads `std.sys.Clock.now()` and reduces `action`.
+pub fn Store.send_now<S: std.Storable, A: std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut st: Store<S, A, R, K>,
+    move action: A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+) needs { std.sys.Clock } {
+    st.now_ns = std.sys.Clock.now()
+    st.send(move action, reduce)
+}
+
+/// Takes the next request due by `now_ns`, oldest first.
+pub fn Store.next_request<S, A, R, K: Copy + Eq>(mut st: Store<S, A, R, K>, now_ns: u64) -> Option<R> {
+    st.now_ns = now_ns
+    for i in 0..st.queue.len() {
+        if st.queue[i].due_ns <= now_ns {
+            let p = (try st.queue.remove(i)).ok()
+            if move p is .Some(q) {
+                if st.track_inflight {
+                    if q.key is .Some(k) {
+                        if !st.active.contains(k) { st.active.push(k) }
+                    }
+                }
+                return .Some(move q.request)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Takes the next cancellation or due request, enabling in-flight cancellation tracking.
+pub fn Store.next_step<S, A, R, K: Copy + Eq>(mut st: Store<S, A, R, K>, now_ns: u64) -> Option<Step<R, K>> {
+    st.track_inflight = true
+    st.now_ns = now_ns
+    if !st.cancels.is_empty() {
+        if (try st.cancels.remove(0)).ok() is .Some(k) { return .Some(.Cancel(k)) }
+    }
+    for i in 0..st.queue.len() {
+        if st.queue[i].due_ns <= now_ns {
+            let p = (try st.queue.remove(i)).ok()
+            if move p is .Some(q) {
+                if q.key is .Some(k) {
+                    if !st.active.contains(k) { st.active.push(k) }
+                }
+                return .Some(.Run { key: q.key, request: move q.request })
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Takes the next cancelled in-flight key, oldest first.
+pub fn Store.next_cancel<S, A, R, K: Copy>(mut st: Store<S, A, R, K>) -> Option<K> {
+    if st.cancels.is_empty() { return .None }
+    (try st.cancels.remove(0)).ok()
+}
+
+/// Marks an in-flight keyed request as completed so later actions with the same key need not cancel it.
+pub fn Store.finish<S, A, R, K: Copy + Eq>(mut st: Store<S, A, R, K>, key: K) {
+    st.active.retain { k => k != key }
+}
+
+/// Drains every request due by `now_ns`, passing each to `perform`.
+pub fn Store.settle<S, A, R, K: Copy + Eq>(mut st: Store<S, A, R, K>, now_ns: u64, perform: (move R) -> ()) {
+    while st.next_request(now_ns) is .Some(r) { perform(move r) }
+}
+
+/// Drains every request regardless of debounce deadlines, useful for snapshots and tests.
+pub fn Store.flush<S, A, R, K: Copy + Eq>(mut st: Store<S, A, R, K>, perform: (move R) -> ()) {
+    while st.next_request(0xFFFF_FFFF_FFFF_FFFF) is .Some(r) { perform(move r) }
+}
+
+/// When the next delayed request is due, if one waits.
+pub fn Store.next_deadline<S, A, R, K>(st: Store<S, A, R, K>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for p in st.queue {
+        best = match best {
+            .Some(b) if b <= p.due_ns => .Some(b)
+            _ => .Some(p.due_ns)
+        }
+    }
+    best
+}
+
+pub fn Store.pending<S, A, R, K>(st: Store<S, A, R, K>) -> u64 { st.queue.len() }
+
+pub fn Store.has_pending<S, A, R, K: Copy + Eq>(st: Store<S, A, R, K>, key: K) -> bool {
+    for p in st.queue { if p.key == .Some(key) { return true } }
+    false
+}

@@ -1,0 +1,309 @@
+/// Exhaustive, virtual-time test stores for full states (`TestStore`) and projected slices of
+/// large/opaque states (`Probe`).
+namespace tca
+
+/// How a test step differed from expectation.
+@derive(Eq, Show)
+pub enum TestFailure {
+    StateMismatch { expected: str, actual: str }
+    InvariantBroken { step: u64, reason: str }
+    UnhandledAction(str)
+    WrongAction { expected: str, actual: str }
+    NothingReceived(str)
+    WrongRequest { expected: str, actual: str }
+    NotDueYet { request: str, due_ns: u64, now_ns: u64 }
+    UnhandledRequest(str)
+    WrongCancel { expected: str, actual: str }
+    UnhandledCancel(str)
+}
+
+/// An exhaustive test store for states that support `Eq + Show + Clone`, with virtual time and
+/// in-flight cancellation tracking.
+pub struct TestStore<S, A, R, K = u64> {
+    pub state: S
+    pub now_ns: u64 = 0
+    pub steps: u64 = 0
+    priv received: Vec<A> = []
+    priv requests: Vec<Pending<R, K>> = []
+    priv active: Vec<K> = []
+    priv cancels: Vec<K> = []
+}
+
+pub fn TestStore.new<S, A, R, K>(move state: S) -> TestStore<S, A, R, K> {
+    TestStore<S, A, R, K> { state }
+}
+
+/// Advances virtual time by `ns` nanoseconds.
+pub fn TestStore.advance<S, A, R, K>(mut t: TestStore<S, A, R, K>, ns: u64) { t.now_ns += ns }
+
+/// Advances virtual time to `ns` (does not move backwards).
+pub fn TestStore.advance_to<S, A, R, K>(mut t: TestStore<S, A, R, K>, ns: u64) { if ns > t.now_ns { t.now_ns = ns } }
+
+/// Advances virtual time to the next delayed request's deadline, if any.
+pub fn TestStore.advance_to_next<S, A, R, K>(mut t: TestStore<S, A, R, K>) -> bool {
+    let best: Option<u64> = .None
+    for p in t.requests {
+        if p.due_ns > t.now_ns {
+            best = match best { .Some(b) if b <= p.due_ns => .Some(b), _ => .Some(p.due_ns) }
+        }
+    }
+    match best {
+        .Some(due) => { t.now_ns = due; true }
+        .None => false
+    }
+}
+
+priv fn apply_test_ops<A: std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut received: Vec<A>,
+    mut requests: Vec<Pending<R, K>>,
+    mut active: Vec<K>,
+    mut cancels: Vec<K>,
+    move ops: Vec<Op<A, R, K>>,
+    now_ns: u64,
+) {
+    for op in move ops {
+        match move op {
+            .Send(a) => received.push(move a)
+            .Run { key, request } => {
+                if key is .Some(k) { cancel_key(mut requests, mut active, mut cancels, true, k) }
+                requests.push(Pending<R, K> { key, due_ns: now_ns, request })
+            }
+            .Later { key, ns, request } => {
+                cancel_key(mut requests, mut active, mut cancels, true, key)
+                requests.push(Pending<R, K> { key: .Some(key), due_ns: now_ns + ns, request })
+            }
+            .Cancel(key) => cancel_key(mut requests, mut active, mut cancels, true, key)
+        }
+    }
+}
+
+priv fn step_full<S: Eq + std.Show + std.Clone + std.Storable, A: std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut t: TestStore<S, A, R, K>,
+    move action: A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+    expect: (mut S) -> (),
+) fails { TestFailure } {
+    let want = t.state.clone()
+    expect(mut want)
+    let e = Effect.new<A, R, K>()
+    reduce(mut t.state, move action, mut e)
+    t.steps += 1
+    apply_test_ops(mut t.received, mut t.requests, mut t.active, mut t.cancels, move e.ops, t.now_ns)
+    if !(t.state == want) { fail TestFailure.StateMismatch { expected: "$want", actual: "${t.state}" } }
+}
+
+/// Sends `action`; `expect` applies the exact state change expected.
+pub fn TestStore.send<S: Eq + std.Show + std.Clone + std.Storable, A: std.Show + std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut t: TestStore<S, A, R, K>,
+    move action: A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+    expect: (mut S) -> (),
+) fails { TestFailure } {
+    if !t.received.is_empty() { fail TestFailure.UnhandledAction("${t.received[0]}") }
+    step_full(mut t, move action, reduce, expect)?
+}
+
+/// Receives the next follow-up action an effect sent, which must equal `want`.
+pub fn TestStore.receive<S: Eq + std.Show + std.Clone + std.Storable, A: Eq + std.Show + std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut t: TestStore<S, A, R, K>,
+    want: A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+    expect: (mut S) -> (),
+) fails { TestFailure } {
+    if t.received.is_empty() { fail TestFailure.NothingReceived("$want") }
+    let got = t.received.remove(0) catch { std.NotFound {} => fail TestFailure.NothingReceived("$want") }
+    if !(got == want) { fail TestFailure.WrongAction { expected: "$want", actual: "$got" } }
+    step_full(mut t, move got, reduce, expect)?
+}
+
+/// Verifies `invariant` holds on the current state.
+pub fn TestStore.check<S, A, R, K>(t: TestStore<S, A, R, K>, invariant: (S) -> Option<str>) fails { TestFailure } {
+    if invariant(t.state) is .Some(reason) { fail TestFailure.InvariantBroken { step: t.steps, reason } }
+}
+
+/// Takes the next due request (requiring `due_ns <= now_ns`), which must equal `want`.
+pub fn TestStore.requested<S, A, R: Eq + std.Show, K: Copy + Eq>(mut t: TestStore<S, A, R, K>, want: R) fails { TestFailure } {
+    if t.requests.is_empty() { fail TestFailure.WrongRequest { expected: "$want", actual: "nothing" } }
+    // Look for the first due request; if none are due, report the earliest delayed request.
+    let at: Option<u64> = .None
+    for i in 0..t.requests.len() {
+        if t.requests[i].due_ns <= t.now_ns { at = .Some(i); break }
+    }
+    let .Some(i) = at else {
+        fail TestFailure.NotDueYet { request: "${t.requests[0].request}", due_ns: t.requests[0].due_ns, now_ns: t.now_ns }
+    }
+    let got = t.requests.remove(i) catch { std.NotFound {} => fail TestFailure.WrongRequest { expected: "$want", actual: "nothing" } }
+    if got.key is .Some(k) {
+        if !t.active.contains(k) { t.active.push(k) }
+    }
+    if !(got.request == want) { fail TestFailure.WrongRequest { expected: "$want", actual: "${got.request}" } }
+}
+
+/// Asserts that no request is currently due at `now_ns` (delayed future requests may still wait).
+pub fn TestStore.assert_none_due<S, A, R: std.Show, K>(t: TestStore<S, A, R, K>) fails { TestFailure } {
+    for p in t.requests {
+        if p.due_ns <= t.now_ns { fail TestFailure.UnhandledRequest("${p.request}") }
+    }
+}
+
+/// Takes the next in-flight cancellation, which must equal `want`.
+pub fn TestStore.cancelled<S, A, R, K: Copy + Eq + std.Show>(mut t: TestStore<S, A, R, K>, want: K) fails { TestFailure } {
+    let got = t.cancels.remove(0) catch { std.NotFound {} => fail TestFailure.WrongCancel { expected: "$want", actual: "nothing" } }
+    if got != want { fail TestFailure.WrongCancel { expected: "$want", actual: "$got" } }
+}
+
+/// Marks an in-flight keyed request as completed.
+pub fn TestStore.finish_key<S, A, R, K: Copy + Eq>(mut t: TestStore<S, A, R, K>, key: K) {
+    t.active.retain { k => k != key }
+}
+
+/// Fails if any action, request (due or delayed), or cancellation was left unhandled.
+pub fn TestStore.finish<S, A: std.Show, R: std.Show, K: std.Show>(t: TestStore<S, A, R, K>) fails { TestFailure } {
+    if !t.received.is_empty() { fail TestFailure.UnhandledAction("${t.received[0]}") }
+    if !t.requests.is_empty() { fail TestFailure.UnhandledRequest("${t.requests[0].request}") }
+    if !t.cancels.is_empty() { fail TestFailure.UnhandledCancel("${t.cancels[0]}") }
+}
+
+// ---- Probe: exhaustive effect, virtual-time, invariant, and projected-slice testing for large/opaque states
+
+/// Like [[TestStore]], but does not require `S: Eq + Show + Clone` — ideal for large application
+/// states that embed UI handles or non-comparable buffers. Tests assert projected slices, invariants,
+/// virtual-time debounces, cancellations, and every emitted request exhaustively.
+pub struct Probe<S, A, R, K = u64> {
+    pub state: S
+    pub now_ns: u64 = 0
+    pub steps: u64 = 0
+    priv received: Vec<A> = []
+    priv requests: Vec<Pending<R, K>> = []
+    priv active: Vec<K> = []
+    priv cancels: Vec<K> = []
+}
+
+pub fn Probe.new<S, A, R, K>(move state: S) -> Probe<S, A, R, K> {
+    Probe<S, A, R, K> { state }
+}
+
+pub fn Probe.advance<S, A, R, K>(mut p: Probe<S, A, R, K>, ns: u64) { p.now_ns += ns }
+
+pub fn Probe.advance_to<S, A, R, K>(mut p: Probe<S, A, R, K>, ns: u64) { if ns > p.now_ns { p.now_ns = ns } }
+
+/// Runs `action` (and drains follow-up actions if `drain_actions` is true).
+pub fn Probe.send<S: std.Storable, A: std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut p: Probe<S, A, R, K>,
+    move action: A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+) {
+    let e = Effect.new<A, R, K>()
+    reduce(mut p.state, move action, mut e)
+    p.steps += 1
+    apply_test_ops(mut p.received, mut p.requests, mut p.active, mut p.cancels, move e.ops, p.now_ns)
+}
+
+/// Runs `action` and exhaustively checks that the projected slice `project(state)` matches `expect`.
+pub fn Probe.send_slice<S: std.Storable, P: Eq + std.Show + std.Clone, A: std.Show + std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut p: Probe<S, A, R, K>,
+    move action: A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+    project: (S) -> P,
+    expect: (mut P) -> (),
+) fails { TestFailure } {
+    if !p.received.is_empty() { fail TestFailure.UnhandledAction("${p.received[0]}") }
+    let want = project(p.state)
+    expect(mut want)
+    p.send(move action, reduce)
+    let got = project(p.state)
+    if !(got == want) { fail TestFailure.StateMismatch { expected: "$want", actual: "$got" } }
+}
+
+/// Receives the next follow-up action an effect sent, checking `want`.
+pub fn Probe.receive<S: std.Storable, A: Eq + std.Show + std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut p: Probe<S, A, R, K>,
+    want: A,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+) fails { TestFailure } {
+    if p.received.is_empty() { fail TestFailure.NothingReceived("$want") }
+    let got = p.received.remove(0) catch { std.NotFound {} => fail TestFailure.NothingReceived("$want") }
+    if !(got == want) { fail TestFailure.WrongAction { expected: "$want", actual: "$got" } }
+    p.send(move got, reduce)
+}
+
+/// Runs every queued follow-up action to quiescence.
+pub fn Probe.drain_actions<S: std.Storable, A: std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+    mut p: Probe<S, A, R, K>,
+    reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
+) {
+    while !p.received.is_empty() {
+        if (try p.received.remove(0)).ok() is .Some(a) { p.send(move a, reduce) }
+    }
+}
+
+/// Checks an invariant on `p.state`.
+pub fn Probe.check<S, A, R, K>(p: Probe<S, A, R, K>, invariant: (S) -> Option<str>) fails { TestFailure } {
+    if invariant(p.state) is .Some(reason) { fail TestFailure.InvariantBroken { step: p.steps, reason } }
+}
+
+/// Takes the next due request (requiring `due_ns <= now_ns`), asserting it equals `want`.
+pub fn Probe.requested<S, A, R: Eq + std.Show, K: Copy + Eq>(mut p: Probe<S, A, R, K>, want: R) fails { TestFailure } {
+    if p.requests.is_empty() { fail TestFailure.WrongRequest { expected: "$want", actual: "nothing" } }
+    let at: Option<u64> = .None
+    for i in 0..p.requests.len() {
+        if p.requests[i].due_ns <= p.now_ns { at = .Some(i); break }
+    }
+    let .Some(i) = at else {
+        fail TestFailure.NotDueYet { request: "${p.requests[0].request}", due_ns: p.requests[0].due_ns, now_ns: p.now_ns }
+    }
+    let got = p.requests.remove(i) catch { std.NotFound {} => fail TestFailure.WrongRequest { expected: "$want", actual: "nothing" } }
+    if got.key is .Some(k) {
+        if !p.active.contains(k) { p.active.push(k) }
+    }
+    if !(got.request == want) { fail TestFailure.WrongRequest { expected: "$want", actual: "${got.request}" } }
+}
+
+/// Takes the next due request without asserting its value, or `.None` if nothing is due yet.
+pub fn Probe.take_due<S, A, R, K: Copy + Eq>(mut p: Probe<S, A, R, K>) -> Option<R> {
+    for i in 0..p.requests.len() {
+        if p.requests[i].due_ns <= p.now_ns {
+            let got = (try p.requests.remove(i)).ok()
+            if move got is .Some(q) {
+                if q.key is .Some(k) {
+                    if !p.active.contains(k) { p.active.push(k) }
+                }
+                return .Some(move q.request)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Drops all queued requests, due or delayed (handy after setup steps).
+pub fn Probe.clear_requests<S, A, R, K>(mut p: Probe<S, A, R, K>) {
+    p.requests.clear()
+    p.cancels.clear()
+}
+
+/// Asserts that no request is currently due at `now_ns`.
+pub fn Probe.assert_none_due<S, A, R: std.Show, K>(p: Probe<S, A, R, K>) fails { TestFailure } {
+    for q in p.requests {
+        if q.due_ns <= p.now_ns { fail TestFailure.UnhandledRequest("${q.request}") }
+    }
+}
+
+/// Takes the next in-flight cancellation, asserting it equals `want`.
+pub fn Probe.cancelled<S, A, R, K: Copy + Eq + std.Show>(mut p: Probe<S, A, R, K>, want: K) fails { TestFailure } {
+    let got = p.cancels.remove(0) catch { std.NotFound {} => fail TestFailure.WrongCancel { expected: "$want", actual: "nothing" } }
+    if got != want { fail TestFailure.WrongCancel { expected: "$want", actual: "$got" } }
+}
+
+pub fn Probe.finish_key<S, A, R, K: Copy + Eq>(mut p: Probe<S, A, R, K>, key: K) {
+    p.active.retain { k => k != key }
+}
+
+pub fn Probe.pending<S, A, R, K>(p: Probe<S, A, R, K>) -> u64 { p.requests.len() }
+
+/// Fails if any action, request (due or delayed), or cancellation was left unhandled.
+pub fn Probe.finish<S, A: std.Show, R: std.Show, K: std.Show>(p: Probe<S, A, R, K>) fails { TestFailure } {
+    if !p.received.is_empty() { fail TestFailure.UnhandledAction("${p.received[0]}") }
+    if !p.requests.is_empty() { fail TestFailure.UnhandledRequest("${p.requests[0].request}") }
+    if !p.cancels.is_empty() { fail TestFailure.UnhandledCancel("${p.cancels[0]}") }
+}
