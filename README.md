@@ -48,7 +48,7 @@ priv fn reduce(mut s: Page, move a: Action, mut fx: tca.Effect<Action, Request, 
 
 ```blood
 let store = tca.Store.new<Page, Action, Request, Slot>(Page {})
-store.send_now(.Typed("blood"), reduce)
+store.send_at(std.sys.Clock.now(), .Typed("blood"), reduce)
 store.settle(std.sys.Clock.now()) { move req =>
     if req is .Search(q) { /* run search */ }
 }

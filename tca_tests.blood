@@ -97,7 +97,7 @@ test "Store debounces by Copy key, reports next_deadline, and cancels in-flight 
 test "reducers can use Blood services directly via direct-dispatch send" {
     provide { std.sys.Clock.Fixed } {
         let st = Store.new<Model, Msg, Req, Slot>(Model {})
-        st.send_now(.Stamp) { mut s, move a, mut fx =>
+        st.send_at(std.sys.Clock.now(), .Stamp) { mut s, move a, mut fx =>
             if a is .Stamp { s.stamped_ns = std.sys.Clock.now() + 42 } else { step_model(mut s, move a, mut fx) }
         }
         assert st.state.stamped_ns == 42 && st.now_ns == 0
