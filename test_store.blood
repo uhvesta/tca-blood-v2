@@ -200,7 +200,7 @@ pub fn Probe.send<S: std.Storable, A: std.Storable, R: std.Storable, K: Copy + E
 }
 
 /// Runs `action` and exhaustively checks that the projected slice `project(state)` matches `expect`.
-pub fn Probe.send_slice<S: std.Storable, P: Eq + std.Show + std.Clone, A: std.Show + std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
+pub fn Probe.send_slice<S: std.Storable, P: Eq + std.Show + std.Clone + std.Storable, A: std.Show + std.Storable, R: std.Storable, K: Copy + Eq + std.Storable>(
     mut p: Probe<S, A, R, K>,
     move action: A,
     reduce: (mut S, move A, mut Effect<A, R, K>) -> (),
