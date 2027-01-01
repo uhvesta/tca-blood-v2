@@ -23,12 +23,18 @@ jobs:
         run: blood lint
       - name: Format diff (advisory)
         uses: uhvesta/blood-fmt@main
+        # It names this Blood for itself, and is trusted.
+        env:
+          BLOOD_TOOLCHAIN: "0.0.23"
         with:
           mode: diff
           paths: .
           fail-on-diff: false
       - name: Centrifuge complexity & layout report (advisory)
         uses: uhvesta/centrifuge@main
+        # It names this Blood for itself, and is trusted.
+        env:
+          BLOOD_TOOLCHAIN: "0.0.23"
         with:
           args: --summary .
           fail-on-warnings: false
