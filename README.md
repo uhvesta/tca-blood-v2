@@ -9,7 +9,7 @@ and `explore` give exhaustive virtual-time and invariant testing.
 blood pkg add github:uhvesta/tca-blood-v2
 ```
 
-The package is called `tca` (`version: "0.2.0"`). It needs Blood 0.0.23 and depends only on `std`.
+The package is called `tca` (`version: "0.2.0"`). It needs Blood 0.0.30 and depends only on `std`.
 
 ## What's new in v2
 
